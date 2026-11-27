@@ -21,15 +21,19 @@ import { errorMessage } from '@/lib/errors';
 import { adminService } from '@/services/adminService';
 import {
   adminDiscoveryService,
+  sourceLicense,
+  sourceLicenseBlockers,
   type AdminAuditLog,
   type DiscoveredCompany,
   type DiscoveredCompanyStatus,
   type DiscoveredOpportunity,
   type DiscoveredOpportunityStatus,
+  type DiscoveryLicenseClass,
   type DiscoveryRun,
   type DiscoverySource,
   type DiscoverySourceType,
   type DiscoveryStats,
+  type SourceLicense,
 } from '@/services/adminDiscoveryService';
 import { useApp } from '@/state/AppProvider';
 import type { Organization } from '@/types';
@@ -71,6 +75,30 @@ const RUN_TONE: Record<DiscoveryRun['status'], 'teal' | 'amber' | 'red'> = {
   running: 'amber',
   partial: 'amber',
   failed: 'red',
+};
+
+const LICENSE_CLASSES: DiscoveryLicenseClass[] = [
+  'open',
+  'permission_required',
+  'non_commercial_only',
+  'restricted',
+  'unknown',
+];
+
+const LICENSE_LABEL: Record<DiscoveryLicenseClass, string> = {
+  open: 'Open licence',
+  permission_required: 'Permission required',
+  non_commercial_only: 'Non-commercial only',
+  restricted: 'Restricted',
+  unknown: 'Unclassified',
+};
+
+const LICENSE_TONE: Record<DiscoveryLicenseClass, 'default' | 'teal' | 'amber' | 'red'> = {
+  open: 'teal',
+  permission_required: 'amber',
+  non_commercial_only: 'amber',
+  restricted: 'red',
+  unknown: 'default',
 };
 
 const COMPANY_TONE: Record<DiscoveredCompanyStatus, 'default' | 'teal' | 'amber' | 'red'> = {
@@ -165,6 +193,19 @@ export function DiscoveryAdmin({
     config: '{\n  "type": "opportunity",\n  "itemPath": "items"\n}',
   });
   const [sourceFormError, setSourceFormError] = useState<string | null>(null);
+
+  const [editingLicenseId, setEditingLicenseId] = useState<string | null>(null);
+  const [licenseDraft, setLicenseDraft] = useState<SourceLicense>({
+    license_class: 'unknown',
+    commercial_approved: false,
+    attribution_required: false,
+    attribution_text: null,
+    allowed_usage: null,
+    content_storage: null,
+    permission_reference: null,
+    last_license_review: null,
+  });
+  const [licenseFormError, setLicenseFormError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -303,8 +344,35 @@ export function DiscoveryAdmin({
     );
   };
 
-  const submitSource = () => {
-    setSourceFormError(null);
+  const submitLicense = (source: DiscoverySource) => {
+    setLicenseFormError(null);
+    if (!licenseDraft.last_license_review?.trim()) {
+      setLicenseFormError('Record the review date (YYYY-MM-DD) to save a licence review.');
+      return;
+    }
+    void perform(
+      source.id,
+      () =>
+        adminDiscoveryService
+          .setDiscoverySourceLicense(source.id, {
+            ...licenseDraft,
+            attribution_text: licenseDraft.attribution_text?.trim() || null,
+            allowed_usage: licenseDraft.allowed_usage?.trim() || null,
+            content_storage: licenseDraft.content_storage?.trim() || null,
+            permission_reference: licenseDraft.permission_reference?.trim() || null,
+            last_license_review: licenseDraft.last_license_review?.trim() || null,
+          })
+          .then((updated) => {
+            if (source.is_enabled && !updated.is_enabled) {
+              return 'Licence review saved. The source was disabled because its licence no longer permits collection.';
+            }
+            return 'Licence review saved';
+          }),
+      'Licence review saved',
+    );
+  };
+
+  const submitSource = () => {    setSourceFormError(null);
     let config: Record<string, unknown>;
     try {
       config = JSON.parse(sourceDraft.config || '{}') as Record<string, unknown>;
@@ -545,6 +613,9 @@ export function DiscoveryAdmin({
             <View style={styles.list}>
               {sources.map((source) => {
                 const busy = busyId === source.id;
+                const license = sourceLicense(source);
+                const enableBlockers = sourceLicenseBlockers(license);
+                const editingLicense = canManageSources && editingLicenseId === source.id;
                 return (
                   <View key={source.id} style={styles.card}>
                     <View style={styles.cardTop}>
@@ -565,6 +636,16 @@ export function DiscoveryAdmin({
                           label={source.is_enabled ? 'Enabled' : 'Disabled'}
                           tone={source.is_enabled ? 'teal' : 'default'}
                         />
+                        <Chip
+                          label={LICENSE_LABEL[license.license_class]}
+                          tone={LICENSE_TONE[license.license_class]}
+                        />
+                        {license.commercial_approved ? (
+                          <Chip label="Commercial approved" tone="teal" />
+                        ) : null}
+                        {license.attribution_required ? (
+                          <Chip label="Attribution required" tone="amber" />
+                        ) : null}
                         {source.requires_credentials ? (
                           <Chip label="Credentials" icon="key" tone="amber" />
                         ) : null}
@@ -575,7 +656,22 @@ export function DiscoveryAdmin({
                       Last run:{' '}
                       {source.last_run_at ? formatRelativeTime(source.last_run_at) : 'never'}
                       {source.terms_url ? ' · Terms recorded' : ' · Terms not recorded'}
+                      {license.permission_reference
+                        ? ' · Permission documented'
+                        : license.license_class === 'permission_required'
+                          ? ' · Permission not documented'
+                          : ''}
                     </Text>
+                    {license.last_license_review ? (
+                      <Text style={styles.cardMeta}>
+                        Licence last reviewed {license.last_license_review}
+                      </Text>
+                    ) : null}
+                    {license.attribution_required && license.attribution_text ? (
+                      <Text style={styles.rejectionNote} numberOfLines={2}>
+                        Attribution: {license.attribution_text}
+                      </Text>
+                    ) : null}
                     {source.last_error ? (
                       <Text style={styles.rejectionNote} numberOfLines={3}>
                         Last error: {source.last_error}
@@ -635,7 +731,14 @@ export function DiscoveryAdmin({
                         <Pressable
                           accessibilityRole="button"
                           disabled={busy}
-                          onPress={() =>
+                          onPress={() => {
+                            if (enableBlockers.length > 0) {
+                              Alert.alert(
+                                'Licence review required',
+                                `This source cannot be enabled yet.\n\n${enableBlockers.join('\n')}\n\nRecord a licence review first.`,
+                              );
+                              return;
+                            }
                             confirmAction(
                               source.is_enabled ? 'Disable source' : 'Enable source',
                               source.is_enabled
@@ -652,8 +755,8 @@ export function DiscoveryAdmin({
                                       ),
                                   'Source updated',
                                 ),
-                            )
-                          }
+                            );
+                          }}
                           style={({ pressed }) => [
                             styles.secondaryButton,
                             pressed && styles.pressed,
@@ -670,7 +773,159 @@ export function DiscoveryAdmin({
                           </Text>
                         </Pressable>
                       ) : null}
+
+                      {canManageSources ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={busy}
+                          onPress={() => {
+                            if (editingLicense) {
+                              setEditingLicenseId(null);
+                              setLicenseFormError(null);
+                              return;
+                            }
+                            setEditingLicenseId(source.id);
+                            setLicenseFormError(null);
+                            setLicenseDraft(sourceLicense(source));
+                          }}
+                          style={({ pressed }) => [
+                            styles.secondaryButton,
+                            pressed && styles.pressed,
+                            busy && styles.disabled,
+                          ]}
+                        >
+                          <Feather name="file-text" size={14} color={colors.navy800} />
+                          <Text style={styles.secondaryText}>
+                            {editingLicense ? 'Close licence' : 'Licence'}
+                          </Text>
+                        </Pressable>
+                      ) : null}
                     </View>
+
+                    {editingLicense ? (
+                      <View style={styles.editForm}>
+                        <Text style={styles.fieldLabel}>Licence classification</Text>
+                        <View style={styles.chipRow}>
+                          {LICENSE_CLASSES.map((option) => (
+                            <Chip
+                              key={option}
+                              label={LICENSE_LABEL[option]}
+                              active={licenseDraft.license_class === option}
+                              tone={LICENSE_TONE[option]}
+                              onPress={() =>
+                                setLicenseDraft((draft) => ({
+                                  ...draft,
+                                  license_class: option,
+                                }))
+                              }
+                            />
+                          ))}
+                        </View>
+                        <Text style={styles.fieldLabel}>Review flags</Text>
+                        <View style={styles.chipRow}>
+                          <Chip
+                            label={licenseDraft.commercial_approved ? 'Commercial: approved' : 'Commercial: not approved'}
+                            active={licenseDraft.commercial_approved}
+                            tone={licenseDraft.commercial_approved ? 'teal' : 'default'}
+                            onPress={() =>
+                              setLicenseDraft((draft) => ({
+                                ...draft,
+                                commercial_approved: !draft.commercial_approved,
+                              }))
+                            }
+                          />
+                          <Chip
+                            label={licenseDraft.attribution_required ? 'Attribution: required' : 'Attribution: not required'}
+                            active={licenseDraft.attribution_required}
+                            tone={licenseDraft.attribution_required ? 'amber' : 'default'}
+                            onPress={() =>
+                              setLicenseDraft((draft) => ({
+                                ...draft,
+                                attribution_required: !draft.attribution_required,
+                              }))
+                            }
+                          />
+                        </View>
+                        <FormField
+                          label="Attribution text"
+                          value={licenseDraft.attribution_text ?? ''}
+                          onChangeText={(value) =>
+                            setLicenseDraft((draft) => ({ ...draft, attribution_text: value }))
+                          }
+                          placeholder="e.g. Republished from SETA X with attribution"
+                          multiline
+                          maxLength={500}
+                        />
+                        <FormField
+                          label="Allowed usage"
+                          value={licenseDraft.allowed_usage ?? ''}
+                          onChangeText={(value) =>
+                            setLicenseDraft((draft) => ({ ...draft, allowed_usage: value }))
+                          }
+                          placeholder="e.g. Opportunity listing only; no bulk redistribution"
+                          multiline
+                          maxLength={500}
+                        />
+                        <FormField
+                          label="Content storage"
+                          value={licenseDraft.content_storage ?? ''}
+                          onChangeText={(value) =>
+                            setLicenseDraft((draft) => ({ ...draft, content_storage: value }))
+                          }
+                          placeholder="e.g. link_only"
+                          maxLength={200}
+                        />
+                        <FormField
+                          label="Permission reference"
+                          value={licenseDraft.permission_reference ?? ''}
+                          onChangeText={(value) =>
+                            setLicenseDraft((draft) => ({
+                              ...draft,
+                              permission_reference: value,
+                            }))
+                          }
+                          placeholder="e.g. Email from data owner, reference number"
+                          autoCapitalize="none"
+                          maxLength={500}
+                        />
+                        <FormField
+                          label="Licence review date (YYYY-MM-DD)"
+                          value={licenseDraft.last_license_review ?? ''}
+                          onChangeText={(value) =>
+                            setLicenseDraft((draft) => ({
+                              ...draft,
+                              last_license_review: value,
+                            }))
+                          }
+                          placeholder="2026-11-16"
+                          autoCapitalize="none"
+                          maxLength={10}
+                        />
+                        {licenseFormError ? (
+                          <Text style={styles.formError}>{licenseFormError}</Text>
+                        ) : null}
+                        <Text style={styles.hint}>
+                          Restricted and unclassified sources cannot be enabled. Permission-required
+                          sources need a documented permission reference. Enabling is also enforced
+                          by the backend and the database once migration 016 is applied.
+                        </Text>
+                        <View style={styles.actionRow}>
+                          <Button
+                            title="Cancel"
+                            variant="secondary"
+                            onPress={() => {
+                              setEditingLicenseId(null);
+                              setLicenseFormError(null);
+                            }}
+                          />
+                          <Button
+                            title="Save licence review"
+                            loading={busy}
+                            onPress={() => submitLicense(source)}
+                          />
+                        </View>
+                      </View>
+                    ) : null}
                   </View>
                 );
               })}

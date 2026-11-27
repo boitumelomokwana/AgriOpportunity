@@ -10,6 +10,66 @@ const { assertPublicUrl, parseRobots, robotsAllows } = require('../src/discovery
 const { runSource } = require('../src/discovery/runner');
 
 /* -------------------------------------------------------------------------- */
+/* Worker module loading                                                      */
+/* -------------------------------------------------------------------------- */
+
+test('scheduler module loads with a resolvable Supabase dependency', () => {
+  // Requiring scheduler must resolve ../supabase (regression: it once pointed
+  // at ./supabase, which does not exist, and crashed the worker at startup).
+  const scheduler = require('../src/discovery/scheduler');
+  const supabase = require('../src/supabase');
+
+  assert.equal(typeof scheduler.startDiscoveryScheduler, 'function');
+  assert.equal(scheduler.DEFAULT_INTERVAL_MS, 15 * 60 * 1000);
+  assert.equal(typeof supabase.getClient, 'function');
+  assert.equal(typeof supabase.isConfigured, 'boolean');
+});
+
+test('worker entry point modules load without starting a discovery run', async () => {
+  // Load the same modules the worker uses, without invoking main() and
+  // without any network or database access.
+  const runner = require('../src/discovery/runner');
+  assert.equal(typeof runner.runDueSources, 'function');
+  assert.equal(typeof runner.runSource, 'function');
+  assert.equal(typeof runner.isDue, 'function');
+});
+
+test('scheduler without Supabase configuration starts a no-op stub', async () => {
+  const { startDiscoveryScheduler, DEFAULT_INTERVAL_MS } = require('../src/discovery/scheduler');
+
+  // src/supabase reads the environment once at require time. Tests never load
+  // .env, so unless the outer shell exported credentials, isConfigured is
+  // false and the scheduler must return a safe no-op stub.
+  const hadUrl = Object.prototype.hasOwnProperty.call(process.env, 'SUPABASE_URL');
+  const hadKey = Object.prototype.hasOwnProperty.call(process.env, 'SUPABASE_SERVICE_ROLE_KEY');
+  const previousUrl = process.env.SUPABASE_URL;
+  const previousKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  try {
+    const scheduler = startDiscoveryScheduler();
+    if (scheduler.stop.length === 0 && typeof scheduler.runNow === 'function') {
+      // Stub branch: never schedules work and never contacts Supabase.
+      const results = await scheduler.runNow();
+      assert.deepEqual(results, []);
+      scheduler.stop();
+    } else {
+      // Configured branch (outer shell exported credentials): only verify
+      // stop() works; do not wait for the first tick.
+      scheduler.stop();
+    }
+  } finally {
+    if (hadUrl) process.env.SUPABASE_URL = previousUrl;
+    else delete process.env.SUPABASE_URL;
+    if (hadKey) process.env.SUPABASE_SERVICE_ROLE_KEY = previousKey;
+    else delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  }
+
+  assert.ok(DEFAULT_INTERVAL_MS > 0);
+});
+
+/* -------------------------------------------------------------------------- */
 /* Fixtures                                                                   */
 /* -------------------------------------------------------------------------- */
 

@@ -2,16 +2,54 @@
 
 const express = require('express');
 
-const { requireAdmin } = require('../adminAuth');
+const { requireAdmin, requireAdminRole } = require('../adminAuth');
 const { isUuid, httpError } = require('../auth');
 const { asHttpError, getClient } = require('../supabase');
 const { runDueSources, runSource } = require('../discovery/runner');
+const {
+  LICENSE_CLASSES,
+  commercialApprovalBlockers,
+  configWithLicense,
+  licenseBlockers,
+  licenseFromSource,
+  normalizeLicense,
+} = require('../discovery/license');
 
 const router = express.Router();
 
 router.use(requireAdmin);
 
 const SOURCE_TYPES = ['json', 'rss', 'html'];
+
+function licenseError(errors) {
+  return httpError('invalid_license_configuration', errors.join(' '), 422, errors);
+}
+
+/**
+ * Governance rule: a source may only be enabled when its licence permits
+ * collection and any commercial-approval claim is properly documented.
+ */
+function assertLicenseAllowsEnable(source) {
+  const license = licenseFromSource(source);
+  const blockers = licenseBlockers(license);
+  if (blockers.length > 0) {
+    throw httpError(
+      'license_blocked',
+      `This source cannot be enabled: ${blockers.join(' ')}`,
+      403,
+      blockers,
+    );
+  }
+  const approvalBlockers = commercialApprovalBlockers(license);
+  if (approvalBlockers.length > 0) {
+    throw httpError(
+      'invalid_license_configuration',
+      `The licence review is incomplete: ${approvalBlockers.join(' ')}`,
+      422,
+      approvalBlockers,
+    );
+  }
+}
 
 function slugifyName(value) {
   return String(value ?? '')
@@ -129,6 +167,17 @@ router.post('/sources', async (req, res, next) => {
     const { errors, payload } = validateSourcePayload(req.body);
     if (errors.length > 0) throw httpError('validation_failed', errors[0], 422, errors);
 
+    // Governance metadata lives in config.license and defaults to unknown /
+    // not commercially approved. New sources are always created disabled.
+    const { license, errors: licenseErrors } = normalizeLicense(
+      payload.config?.license,
+    );
+    if (licenseErrors.length > 0) throw licenseError(licenseErrors);
+    payload.config = configWithLicense(payload.config ?? {}, license);
+    payload.is_enabled = payload.is_enabled === true;
+
+    if (payload.is_enabled) assertLicenseAllowsEnable({ config: payload.config });
+
     const client = getClient();
     const { data, error } = await client
       .from('discovery_sources')
@@ -179,6 +228,28 @@ router.patch('/sources/:id', async (req, res, next) => {
     }
 
     const client = getClient();
+
+    // Merge the incoming licence with the stored one so partial updates keep
+    // the recorded review intact.
+    let mergedConfig = null;
+    if (payload.config !== undefined) {
+      const { license, errors: licenseErrors } = normalizeLicense(payload.config.license);
+      if (licenseErrors.length > 0) throw licenseError(licenseErrors);
+      mergedConfig = configWithLicense(payload.config, license);
+      payload.config = mergedConfig;
+    }
+
+    if (payload.is_enabled === true) {
+      const { data: source, error } = await client
+        .from('discovery_sources')
+        .select('config')
+        .eq('id', req.params.id)
+        .single();
+      if (error) throw asHttpError(error, 'Could not load the discovery source.');
+      if (!source) throw httpError('source_not_found', 'Discovery source not found.', 404);
+      assertLicenseAllowsEnable({ config: mergedConfig ?? source.config });
+    }
+
     const { data, error } = await client
       .from('discovery_sources')
       .update(payload)
@@ -191,6 +262,69 @@ router.patch('/sources/:id', async (req, res, next) => {
       fields: Object.keys(payload),
       is_enabled: data.is_enabled,
     });
+    res.json({ data });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/* -------------------------------------------------------------------------- */
+/* Licence review                                                             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Record a licence review on a source. This is the only supported way to move
+ * a source out of "unknown". Enabling stays governed by assertLicenseAllowsEnable
+ * (here and, once applied, in migration 016 at database level).
+ */
+router.patch('/sources/:id/license', requireAdminRole('super_admin'), async (req, res, next) => {
+  try {
+    if (!isUuid(req.params.id)) {
+      throw httpError('invalid_id', 'The source id must be a UUID.', 400);
+    }
+    const { license, errors } = normalizeLicense(req.body?.license);
+    if (errors.length > 0) throw licenseError(errors);
+
+    // A licence review must be documented: a review date is mandatory.
+    if (!license.last_license_review) {
+      throw licenseError([
+        'A licence review must include license.last_license_review (YYYY-MM-DD).',
+      ]);
+    }
+
+    const approvalBlockers = commercialApprovalBlockers(license);
+    if (approvalBlockers.length > 0) throw licenseError(approvalBlockers);
+
+    const client = getClient();
+    const { data: source, error: sourceError } = await client
+      .from('discovery_sources')
+      .select('*')
+      .eq('id', req.params.id)
+      .single();
+    if (sourceError) throw asHttpError(sourceError, 'Could not load the discovery source.');
+    if (!source) throw httpError('source_not_found', 'Discovery source not found.', 404);
+
+    const config = configWithLicense(source.config, license);
+    // A source whose licence no longer permits collection is disabled by the
+    // same review, so a prohibited state can never linger.
+    const blockers = licenseBlockers(license);
+    const is_enabled = blockers.length > 0 ? false : source.is_enabled;
+
+    const { data, error } = await client
+      .from('discovery_sources')
+      .update({ config, is_enabled })
+      .eq('id', req.params.id)
+      .select('*')
+      .single();
+    if (error) throw asHttpError(error, 'Could not save the licence review.');
+
+    await writeAudit(req, client, 'discovery.source_license_reviewed', 'discovery_source', data.id, {
+      license_class: license.license_class,
+      commercial_approved: license.commercial_approved,
+      last_license_review: license.last_license_review,
+      auto_disabled: blockers.length > 0 && source.is_enabled,
+    });
+
     res.json({ data });
   } catch (error) {
     next(error);
@@ -214,6 +348,8 @@ router.post('/sources/:id/run', async (req, res, next) => {
       .maybeSingle();
     if (error) throw asHttpError(error, 'Could not load the discovery source.');
     if (!source) throw httpError('source_not_found', 'Discovery source not found.', 404);
+
+    assertLicenseAllowsEnable(source);
 
     const result = await runSource(client, source, {
       triggerType: 'manual',

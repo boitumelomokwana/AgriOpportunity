@@ -4,10 +4,12 @@ This folder contains the additive migration set for the authoritative
 `AgriOpportunity_Supabase` project plus SQL verification tests and optional demo
 seeds.
 
-> **Status:** migrations `001`–`013` and both SQL test suites were executed
+> **Status:** migrations `001`–`016` and all four SQL test suites were executed
 > successfully on a throwaway local PostgreSQL 18 cluster. They have **not** been
-> pushed to the hosted Supabase project because no project credentials were
-> supplied. Treat the hosted push as pending approval.
+> pushed to the hosted Supabase project because no service-role credentials were
+> supplied. Treat the hosted push as pending approval. The hosted project does
+> answer REST requests with the publishable key (published categories and
+> opportunities are readable; private tables correctly return `401`).
 
 Nothing is dropped or rewritten. Every migration uses `IF NOT EXISTS` /
 `ADD COLUMN IF NOT EXISTS` or creates new objects, so existing users, profiles,
@@ -35,9 +37,17 @@ supabase/
                                       application history, reminders, org/search fields
     012_extended_functions.sql        matching, search, reminder, admin RPCs
     013_extended_rls_triggers.sql     RLS for new tables, search/history triggers
+    014_discovery.sql                 discovery sources/runs/companies/opportunities,
+                                      admin RPCs and audit logging
+    015_company_portal.sql            company profile fields, submission source,
+                                      company-owned listing and applicant RPCs
+    016_license_governance.sql        licence-aware discovery source rules mirroring
+                                      BACKEND/src/discovery/license.js
   tests/
     verify_setup.sql                  schema, policy and workflow smoke test
     extended_features_test.sql        end-to-end feature/RLS/workflow test
+    discovery_test.sql                discovery lifecycle + licence governance test
+    company_portal_test.sql           company listing/applicant ownership test
   seed/
     demo_data.sql                     FAKE companies + opportunities (dev only)
     remove_demo_data.sql              removes those rows
@@ -58,7 +68,7 @@ loads them at runtime.
 ```bash
 supabase link --project-ref <project-ref>
 supabase migration list          # see what is already applied
-supabase db push                 # applies 001-013 in order
+supabase db push                 # applies 001-016 in order
 ```
 
 Then run the verification SQL in the Supabase SQL editor:
@@ -66,6 +76,8 @@ Then run the verification SQL in the Supabase SQL editor:
 ```
 supabase/tests/verify_setup.sql        -- expect: ALL CHECKS PASSED
 supabase/tests/extended_features_test.sql
+supabase/tests/discovery_test.sql      -- expect: ALL DISCOVERY CHECKS PASSED
+supabase/tests/company_portal_test.sql
 ```
 
 ### Local PostgreSQL
@@ -84,6 +96,18 @@ The migrations only need a minimal `auth` schema stub because they reference
   `verified_by`) and presentation fields (`logo_url`, `cover_url`, `tags`, …).
 - **Opportunities:** `is_featured`, moderation timestamps, `quality_score` and a
   stored `search_vector` with a GIN index.
+- **Discovery (014–016):** `discovery_sources`, `discovery_runs`,
+  `discovered_companies`, `discovered_opportunities` plus admin RPCs
+  (`upsert_discovery_source`, `set_discovery_source_enabled`,
+  `promote_*`/`reject_*`/`update_*`/`merge_discovered_company`,
+  `discovery_admin_stats`). Admin-readable only; authenticated users have no
+  direct write policy. Licence metadata lives in
+  `discovery_sources.config->'license'`.
+- **Company portal (015):** optional `registered_business_name` and
+  `contact_person` fields, the `company_portal` submission source, and
+  `SECURITY DEFINER` RPCs so owners/managers can manage only their own
+  organisation’s listings and applicants. Applicants in the private `interested`
+  state are not exposed as applications.
 
 ## Opportunity workflow
 
@@ -169,6 +193,48 @@ as a SHA-256 hash, and formatted `agri_<8hex>_<48hex>`. Revoke with
 `revoke_company_api_key`. Scheduled-sync credentials belong in Supabase Vault
 (`vault_secret_id`), never in a table column.
 
+## Discovery subsystem (014–016)
+
+| Table | Purpose |
+|---|---|
+| `discovery_sources` | JSON/RSS/HTML source configuration, schedule, enabled flag and licence metadata in `config->'license'` |
+| `discovery_runs` | one row per sweep: status, counts, duration, error, actor |
+| `discovered_companies` | pending import candidates matched against `organizations` by name/website |
+| `discovered_opportunities` | pending import candidates with raw payload and normalised fields |
+
+Rules enforced in SQL and mirrored by `BACKEND/src/discovery/license.js`:
+
+- New sources are created **disabled**. Changing source configuration or licence
+  requires `super_admin`.
+- `license_class` must be one of `open`, `permission_required`,
+  `non_commercial_only`, `restricted` or `unknown`.
+- `restricted` and unclassified (`unknown`) sources can never be enabled.
+- `permission_required` needs `config.license.permission_reference`;
+  `non_commercial_only` cannot be commercially approved without a documented
+  permission reference.
+- Promotion/rejection/edits are audited RPCs. Promotion is the only path from a
+  discovered row into `organizations`/`opportunities`; the frontend never
+  auto-verifies or auto-publishes.
+- Discovered content stays `pending`, `published = false` and
+  `verification_status = 'pending'` until an authorised admin promotes and then
+  reviews it through the normal workflow.
+
+The service-role discovery worker writes these tables directly because
+`auth.uid()` is `null` for service-role requests; admin content actions use the
+authenticated user's session and the audited RPCs.
+
+## Company self-service portal (015)
+
+- Company members can list, create, edit and withdraw only their own
+  organisation's opportunities through `SECURITY DEFINER` RPCs.
+- Company-owned submissions use `submission_source = 'company_portal'` and still
+  start as `pending`.
+- Applicant review is restricted to the company's own opportunities. Contact
+  details are returned only to approved owners/managers, and only through the
+  narrow RPC field list — there is no broad profile SELECT policy for companies.
+- `company_portal_test.sql` covers ownership, cross-company denial, applicant
+  visibility and withdrawal.
+
 ## Realtime
 
 Tables in the `supabase_realtime` publication: `opportunities`,
@@ -210,8 +276,14 @@ synchronisation and the review workflow inside a rolled-back transaction.
 - company API key generation and submission;
 - RLS denials for cross-user access.
 
-Both suites completed successfully on local PostgreSQL 18. They must be re-run
-against the hosted project after `db push`.
+`tests/discovery_test.sql` exercises the discovery lifecycle: source creation,
+licence defaults, enabling only allowed sources, importing pending/unpublished
+companies and opportunities, promotion/rejection, audit rows and student
+denials. `tests/company_portal_test.sql` covers company owns/does-not-own
+listing and applicant access.
+
+All four suites completed successfully on local PostgreSQL 18. They must be
+re-run against the hosted project after `db push`.
 
 ## Environment
 
@@ -222,7 +294,7 @@ The database itself needs no custom environment variables. The clients use:
 ```env
 EXPO_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co
 EXPO_PUBLIC_SUPABASE_ANON_KEY=<anon-key>
-EXPO_PUBLIC_API_URL=http://<your-lan-ip>:3000/api
+EXPO_PUBLIC_API_URL=http://<your-lan-ip>:3000
 ```
 
 **Backend (`APP/BACKEND/.env`)**
@@ -232,6 +304,8 @@ PORT=3000
 SUPABASE_URL=https://<project-ref>.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=<service-role-key>
 CORS_ORIGINS=*
+DISCOVERY_SCHEDULER_ENABLED=false
+DISCOVERY_SCHEDULER_INTERVAL_SECONDS=900
 ```
 
 Never place the service-role key in the Expo app or commit any `.env` file.

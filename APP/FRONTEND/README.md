@@ -9,7 +9,7 @@ the anon key and row-level security.
 
 - Node.js 20+
 - Expo Go on a device, or an Android/iOS simulator, or a browser
-- A Supabase project with migrations `001`–`013` applied
+- A Supabase project with migrations `001`–`016` applied
 
 ## Setup
 
@@ -22,12 +22,14 @@ the anon key and row-level security.
    ```env
    EXPO_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co
    EXPO_PUBLIC_SUPABASE_ANON_KEY=<anon-key>
-   EXPO_PUBLIC_API_URL=http://<your-lan-ip>:3000/api
+   EXPO_PUBLIC_API_URL=http://<your-lan-ip>:3000
    ```
 
-   Only the **anon** key belongs here. Never put the service-role key in an Expo
-   app. If the Supabase variables are missing the app shows a configuration
-   error; it does not fall back to mock data.
+   `EXPO_PUBLIC_API_URL` is the backend origin without `/api`; values that still
+   end in `/api` are accepted for backwards compatibility. Only the **anon** key
+   belongs here. Never put the service-role key in an Expo app. If the Supabase
+   variables are missing the app shows a configuration error; it does not fall
+   back to mock data.
 
 2. Install dependencies (PowerShell execution policy blocks bare `npm`, so wrap
    it):
@@ -60,10 +62,10 @@ src/
     deadlines.tsx      closing-date reminders
     organization.tsx   company registration and listings
     admin.tsx          role-aware admin dashboard
-  components/          existing design system components
+  components/          design system + admin/company panels
   constants/           theme, categories
   lib/                 Supabase client, mappers, error messages
-  services/            all database access
+  services/            all database, admin and discovery access
   state/               AuthProvider + AppProvider
   types/               shared UI types
   utils/               date/number/text helpers
@@ -103,7 +105,13 @@ The opportunity detail screen shows the reasons behind the score.
 ## Auth notes
 
 - Sign-up creates the auth user; a database trigger creates the profile row.
-- Email confirmation may be required depending on the Supabase project's Auth
+- The sign-in screen has three audiences: **Student / User**, **Company** and
+  **Administrator**. Administrator login uses the same Supabase Auth users; the
+  role comes from `admin_roles`. The admin screen re-checks the role on open and
+  signs the user out on denial or verification failure.
+- Company login resolves the user's membership in `organization_members` and
+  refuses accounts with no linked company.
+- Email confirmation may be required depending on the Supabase project’s Auth
   settings.
 - Password reset sends the Supabase reset email. Deep-link handling for the
   mobile reset flow is not implemented yet; use the web/Supabase flow until it
@@ -111,14 +119,39 @@ The opportunity detail screen shows the reasons behind the score.
 - Admin access is read from `admin_roles`; UI actions are also hidden for roles
   that cannot use them, but the database enforces every action.
 
+## Admin dashboard
+
+The dashboard reads real Supabase data and only exposes controls the signed-in
+role may use:
+
+- **Overview** — platform, quality and discovery statistics.
+- **Review / Reports** — opportunity review, publish/unpublish and report
+  moderation (`opportunity_admin`/`super_admin`).
+- **Companies** — organisation details and verification.
+- **Users / Audit log** — user search, suspension, role assignment and the
+  `admin_logs` trail (`super_admin` only).
+- **Discovery** — sources, runs, discovered companies and opportunities.
+  Licence review and source configuration are Super Admin only; content edits
+  use `can_manage_content`; promotion/rejection uses
+  `can_review_opportunities`.
+
+Discovery content actions call audited `SECURITY DEFINER` RPCs from the signed-in
+session. Manual runs and source/licence updates call the JWT-protected backend
+at `EXPO_PUBLIC_API_URL`; the Expo app never holds the service-role key.
+
 ## Validation
 
 ```powershell
 node node_modules/typescript/bin/tsc --noEmit
+cmd /c "npx expo export --platform web"
 ```
 
 The project has no unit-test runner configured. Database behaviour is covered by
 the SQL suites in `APP/Database/AgriOpportunity_Supabase/supabase/tests/`.
+
+The Supabase client uses a non-persistent in-memory auth store during Node/web
+server rendering and AsyncStorage/localStorage in the browser, so `expo export`
+does not crash on `window is not defined`.
 
 ## Known limitations
 

@@ -263,61 +263,28 @@ export async function listCompanyApplications(
   organizationId: string,
 ): Promise<CompanyApplication[]> {
   const client = requireSupabase();
-  const { data, error } = await client
-    .from('applications')
-    .select(
-      'id, user_id, opportunity_id, status, applied_at, notes, updated_at, opportunities!inner(id, title, organization_id)',
-    )
-    .eq('opportunities.organization_id', organizationId)
-    .order('updated_at', { ascending: false });
+  // Applicant data comes from the narrowly scoped SECURITY DEFINER RPC added
+  // in migration 015. We never query public.profiles directly: the RPC decides
+  // which fields the caller may see (contact details are limited to approved
+  // owners/managers) and rejects any organisation the caller does not belong to.
+  const { data, error } = await client.rpc('company_list_applicants', {
+    p_organization_id: organizationId,
+  });
   if (error) throw toAppError(error);
 
-  const rows = (data ?? []) as Row[];
-  const userIds = [
-    ...new Set(
-      rows
-        .map((row) => row.user_id)
-        .filter((id): id is string => typeof id === 'string' && id.length > 0),
-    ),
-  ];
-
-  const profiles = new Map<string, { name: string; email: string | null; phone: string | null }>();
-  if (userIds.length > 0) {
-    const { data: profileRows, error: profileError } = await client
-      .from('profiles')
-      .select('id, full_name, email, phone')
-      .in('id', userIds);
-    // A company only sees applicant profiles through the RLS policy added in
-    // migration 015. If that policy is not applied yet, keep the application
-    // rows visible with an anonymous label rather than failing the screen.
-    if (!profileError) {
-      for (const profile of profileRows ?? []) {
-        profiles.set(String(profile.id), {
-          name: String(profile.full_name ?? '').trim(),
-          email: profile.email ?? null,
-          phone: profile.phone ?? null,
-        });
-      }
-    }
-  }
-
-  return rows.map((row) => {
-    const opportunity = row.opportunities as Row | null;
-    const profile = profiles.get(String(row.user_id));
-    return {
-      id: String(row.id),
-      userId: String(row.user_id),
-      opportunityId: String(row.opportunity_id),
-      opportunityTitle: String(opportunity?.title ?? 'Opportunity'),
-      applicantName: profile?.name || 'Student applicant',
-      applicantEmail: profile?.email ?? null,
-      applicantPhone: profile?.phone ?? null,
-      status: toUiApplicationStatus(row.status),
-      appliedAt: row.applied_at ?? null,
-      updatedAt: String(row.updated_at ?? row.created_at ?? ''),
-      notes: row.notes ?? null,
-    };
-  });
+  return ((data ?? []) as Row[]).map((row) => ({
+    id: String(row.application_id),
+    userId: row.applicant_id ? String(row.applicant_id) : null,
+    opportunityId: String(row.opportunity_id),
+    opportunityTitle: String(row.opportunity_title ?? 'Opportunity'),
+    applicantName: row.applicant_name ? String(row.applicant_name) : '',
+    applicantEmail: row.applicant_email ?? null,
+    applicantPhone: row.applicant_phone ?? null,
+    status: toUiApplicationStatus(row.status),
+    appliedAt: row.applied_at ?? null,
+    updatedAt: String(row.updated_at ?? row.applied_at ?? ''),
+    notes: row.notes ?? null,
+  }));
 }
 
 export async function setCompanyApplicationStatus(

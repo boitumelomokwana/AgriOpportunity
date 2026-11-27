@@ -44,7 +44,9 @@ export function Chip({ label, active, onPress, icon, tone = 'default' }: ChipPro
       ]}
     >
       {icon ? <Feather name={icon} size={13} color={tones.color} /> : null}
-      <Text style={[styles.label, { color: tones.color }]}>{label}</Text>
+      <Text numberOfLines={1} style={[styles.label, { color: tones.color }]}>
+        {label}
+      </Text>
     </View>
   );
 
@@ -55,7 +57,7 @@ export function Chip({ label, active, onPress, icon, tone = 'default' }: ChipPro
       accessibilityRole="button"
       accessibilityState={{ selected: Boolean(active) }}
       onPress={onPress}
-      hitSlop={4}
+      hitSlop={6}
     >
       {content}
     </Pressable>
@@ -64,7 +66,7 @@ export function Chip({ label, active, onPress, icon, tone = 'default' }: ChipPro
 
 const styles = StyleSheet.create({
   chip: {
-    minHeight: 34,
+    minHeight: 40,
     paddingHorizontal: spacing.md,
     borderRadius: radius.pill,
     borderWidth: 1,

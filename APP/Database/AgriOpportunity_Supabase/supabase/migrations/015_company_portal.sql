@@ -10,8 +10,18 @@
 --   3. SECURITY DEFINER RPCs so company owners/managers can create, edit and
 --      withdraw their OWN organisation's opportunities, and review applicants
 --      for their OWN organisation's opportunities.
---   4. Read-only RLS so company members can see those applications and the
---      applicant's basic contact details.
+--   4. Read-only RLS so company members can see applications for their OWN
+--      organisation's opportunities. Applicant details are returned by a
+--      narrowly scoped SECURITY DEFINER RPC; contact details are only returned
+--      to approved owners/managers.
+--
+-- Privacy notes
+--   * There is deliberately NO broad profile SELECT policy for companies.
+--     Companies cannot select public.profiles directly. The only applicant
+--     data they receive is the explicit field list returned by
+--     public.company_list_applicants().
+--   * Applications still in the student's private "interested" (saved) state
+--     are not treated as applications and are not exposed to companies.
 --
 -- What it deliberately does NOT do
 --   * It never disables RLS.
@@ -20,7 +30,7 @@
 --   * It does not grant anything to anon or service_role.
 --   * It does not delete or rewrite existing rows.
 --
--- Rollback: drop the four functions, the two policies and the two columns.
+-- Rollback: drop the five functions, the one RLS policy and the two columns.
 -- =====================================================================
 
 -- ---------------------------------------------------------------------
@@ -414,6 +424,9 @@ begin
   if not found then
     raise exception 'Application not found' using errcode = 'P0002';
   end if;
+  if v_app.status = 'interested' then
+    raise exception 'This student has not applied yet' using errcode = '42501';
+  end if;
 
   select o.organization_id, o.title into v_org, v_title
   from public.opportunities o where o.id = v_app.opportunity_id;
@@ -450,12 +463,20 @@ $$;
 -- ---------------------------------------------------------------------
 -- 6. RLS for company applicant review
 --    (read-only; status changes still go through the RPC above)
+--
+-- A member of an organisation may read applications for that organisation's
+-- own opportunities. The EXISTS check pins the opportunity to the caller's
+-- membership, so Company A can never read Company B's rows.
+--
+-- 'interested' is the student's private saved/tracking state, not an
+-- application. It is deliberately excluded here and in the RPC below.
 -- ---------------------------------------------------------------------
 drop policy if exists "applications_select_org" on public.applications;
 create policy "applications_select_org" on public.applications
   for select to authenticated
   using (
-    exists (
+    applications.status <> 'interested'
+    and exists (
       select 1
       from public.opportunities o
       where o.id = applications.opportunity_id
@@ -464,37 +485,142 @@ create policy "applications_select_org" on public.applications
     )
   );
 
--- A company member may read the basic profile of someone who applied to that
--- company. Nothing else on the profile row is exposed, and only for their own
--- organisation's applications.
+-- Remove the old broad policy if an earlier draft of this migration was ever
+-- applied. Companies must never be able to SELECT whole profile rows.
 drop policy if exists "profiles_select_applicants" on public.profiles;
-create policy "profiles_select_applicants" on public.profiles
-  for select to authenticated
-  using (
-    exists (
-      select 1
-      from public.applications a
-      join public.opportunities o on o.id = a.opportunity_id
-      where a.user_id = profiles.id
-        and o.organization_id is not null
-        and public.is_org_member(o.organization_id)
-    )
-  );
 
 -- ---------------------------------------------------------------------
--- 7. Function grants (never to anon or public)
+-- 7. Scoped applicant RPC
+--
+-- This is the ONLY way a company reads applicant details. It is
+-- SECURITY DEFINER with an empty search_path and fully schema-qualified
+-- references, so a caller cannot shadow tables/functions with search_path.
+--
+-- Rules enforced here, not in the UI:
+--   * the caller must be signed in (auth.uid() is not null);
+--   * the caller must be a member of p_organization_id;
+--   * rows must belong to an opportunity owned by p_organization_id;
+--   * only real applications are returned ('interested' is excluded);
+--   * contact fields (applicant_id, name, email, phone, notes) are returned
+--     ONLY when the caller is an owner/manager of an APPROVED organisation.
+--     A plain 'member' gets status/title/timestamps only.
+--
+-- No dynamic SQL, no caller-supplied user id, no caller-supplied opportunity
+-- id. The only input is an organisation id that is membership-checked.
+-- ---------------------------------------------------------------------
+create or replace function public.company_list_applicants(
+  p_organization_id uuid
+)
+returns table (
+  application_id    uuid,
+  applicant_id      uuid,
+  opportunity_id    uuid,
+  opportunity_title text,
+  applicant_name    text,
+  applicant_email   text,
+  applicant_phone   text,
+  status            text,
+  applied_at        timestamptz,
+  updated_at        timestamptz,
+  notes             text
+)
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_uid          uuid := auth.uid();
+  v_is_manager   boolean := false;
+  v_org_approved boolean := false;
+  v_can_contact  boolean := false;
+begin
+  if v_uid is null then
+    raise exception 'Sign in required' using errcode = '42501';
+  end if;
+
+  if p_organization_id is null then
+    raise exception 'Company is required' using errcode = '22023';
+  end if;
+
+  -- Membership check: the caller must belong to this exact organisation.
+  if not exists (
+    select 1
+    from public.organization_members om
+    where om.organization_id = p_organization_id
+      and om.user_id = v_uid
+  ) then
+    raise exception 'You do not have access to this company'
+      using errcode = '42501';
+  end if;
+
+  v_is_manager := exists (
+    select 1
+    from public.organization_members om
+    where om.organization_id = p_organization_id
+      and om.user_id = v_uid
+      and om.role in ('owner', 'manager')
+  );
+
+  v_org_approved := exists (
+    select 1
+    from public.organizations o
+    where o.id = p_organization_id
+      and o.status = 'approved'
+  );
+
+  -- Contact details are a management privilege, and only for approved
+  -- companies. A 'member' never gets them, even for their own organisation.
+  v_can_contact := v_is_manager and v_org_approved;
+
+  return query
+  select
+    a.id                                             as application_id,
+    case when v_can_contact then a.user_id end       as applicant_id,
+    o.id                                             as opportunity_id,
+    o.title                                          as opportunity_title,
+    case when v_can_contact then p.full_name end     as applicant_name,
+    case when v_can_contact then p.email end         as applicant_email,
+    case when v_can_contact then p.phone end         as applicant_phone,
+    a.status                                         as status,
+    a.applied_at                                     as applied_at,
+    a.updated_at                                     as updated_at,
+    case when v_can_contact then a.notes end         as notes
+  from public.applications a
+  join public.opportunities o on o.id = a.opportunity_id
+  left join public.profiles p on p.id = a.user_id
+  where o.organization_id = p_organization_id
+    and a.status <> 'interested'
+  order by a.updated_at desc;
+end;
+$$;
+
+comment on function public.company_list_applicants(uuid) is
+  'Returns only the applicant fields a company needs for its own organisation. Contact fields are limited to approved owners/managers; plain members receive status/title/timestamps only.';
+
+-- ---------------------------------------------------------------------
+-- 8. Function grants (never to anon or public)
 -- ---------------------------------------------------------------------
 revoke all on function public.company_create_opportunity(uuid, jsonb) from public;
 revoke all on function public.company_update_opportunity(uuid, jsonb) from public;
 revoke all on function public.company_delete_opportunity(uuid) from public;
 revoke all on function public.company_set_application_status(uuid, text, text) from public;
+revoke all on function public.company_list_applicants(uuid) from public;
 
 revoke all on function public.company_create_opportunity(uuid, jsonb) from anon;
 revoke all on function public.company_update_opportunity(uuid, jsonb) from anon;
 revoke all on function public.company_delete_opportunity(uuid) from anon;
 revoke all on function public.company_set_application_status(uuid, text, text) from anon;
+revoke all on function public.company_list_applicants(uuid) from anon;
+
+revoke all on function public.company_create_opportunity(uuid, jsonb) from service_role;
+revoke all on function public.company_update_opportunity(uuid, jsonb) from service_role;
+revoke all on function public.company_delete_opportunity(uuid) from service_role;
+revoke all on function public.company_set_application_status(uuid, text, text) from service_role;
+revoke all on function public.company_list_applicants(uuid) from service_role;
 
 grant execute on function public.company_create_opportunity(uuid, jsonb) to authenticated;
 grant execute on function public.company_update_opportunity(uuid, jsonb) to authenticated;
 grant execute on function public.company_delete_opportunity(uuid) to authenticated;
 grant execute on function public.company_set_application_status(uuid, text, text) to authenticated;
+grant execute on function public.company_list_applicants(uuid) to authenticated;

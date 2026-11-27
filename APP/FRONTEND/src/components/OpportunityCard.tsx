@@ -25,11 +25,15 @@ export function OpportunityCard({ opportunity, saved, onSave, onOpen }: Opportun
     >
       <View style={styles.topRow}>
         <View style={styles.categoryPill}>
-          <Text style={styles.categoryText}>{opportunity.category}</Text>
+          <Text style={styles.categoryText} numberOfLines={1}>
+            {opportunity.category}
+          </Text>
         </View>
         <View style={styles.actions}>
           <View style={styles.matchPill}>
-            <Text style={styles.matchText}>{opportunity.match}% match</Text>
+            <Text style={styles.matchText} numberOfLines={1}>
+              {opportunity.match}% match
+            </Text>
           </View>
           <Pressable
             accessibilityRole="button"
@@ -118,6 +122,8 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     paddingHorizontal: spacing.sm,
     paddingVertical: 4,
+    flexShrink: 1,
+    maxWidth: '62%',
   },
   categoryText: {
     ...type.label,
@@ -128,6 +134,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
+    flexShrink: 0,
   },
   matchPill: {
     backgroundColor: colors.blue50,

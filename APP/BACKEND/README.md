@@ -1,9 +1,10 @@
 # AgriOpportunities company API
 
 Express service that lets approved companies submit opportunities to the
-authoritative Supabase database. All writes go through the security-definer
-function `public.submit_company_opportunity`, so ownership, validation and the
-review workflow stay enforced in the database even if this service is bypassed.
+authoritative Supabase database, and hosts the admin discovery endpoints and
+worker. All company writes go through the security-definer function
+`public.submit_company_opportunity`, so ownership, validation and the review
+workflow stay enforced in the database even if this service is bypassed.
 
 ```
 POST   /api/company/opportunities        create (status starts as pending)
@@ -11,15 +12,25 @@ GET    /api/company/opportunities        list this company's opportunities
 GET    /api/company/opportunities/:id    fetch one of this company's listings
 PUT    /api/company/opportunities/:id    update (material changes return to review)
 DELETE /api/company/opportunities/:id    withdraw (soft delete + audit history)
+
+GET    /api/admin/discovery/sources             list sources (admin JWT)
+POST   /api/admin/discovery/sources             create source, disabled by default
+PATCH  /api/admin/discovery/sources/:id         update source/config/licence
+PATCH  /api/admin/discovery/sources/:id/license record a licence review
+POST   /api/admin/discovery/sources/:id/run     run one enabled source now
+POST   /api/admin/discovery/run-due             run all due enabled sources
+GET    /api/admin/discovery/runs               recent run history
+
 GET    /health                           liveness (no database call)
 GET    /ready                            readiness (checks Supabase)
 ```
 
-> **Verified locally:** `npm run check` passes; `/health` returns 200,
+> **Verified locally:** `npm run check` passes; `npm test` passes the discovery,
+> licence-governance and scheduler suites (26 tests); `/health` returns 200,
 > `/ready` returns 503 with a clear message while credentials are empty, and
 > 400/401/404/503 responses use the documented JSON envelope. The service has
-> **not** been run against a real Supabase project because no credentials were
-> supplied.
+> **not** been run against a real Supabase project or approved discovery source
+> because no credentials/sources were supplied.
 
 ## Setup
 
@@ -30,6 +41,8 @@ GET    /ready                            readiness (checks Supabase)
    SUPABASE_URL=https://your-project.supabase.co
    SUPABASE_SERVICE_ROLE_KEY=...
    CORS_ORIGINS=*
+   DISCOVERY_SCHEDULER_ENABLED=false
+   DISCOVERY_SCHEDULER_INTERVAL_SECONDS=900
    ```
 
    The service-role key bypasses RLS. Keep it on the server; never put it in the
@@ -186,6 +199,52 @@ Invoke-RestMethod -Method Delete `
   -Uri "http://localhost:3000/api/company/opportunities/$id" `
   -Headers @{ Authorization = "Bearer $key" }
 ```
+
+## Discovery worker and admin endpoints
+
+The worker is a standalone Node process and is the recommended production
+scheduler:
+
+```powershell
+cmd /c "npm run discovery:once"      # one sweep of due enabled sources
+cmd /c "npm run discovery:worker"    # long-running scheduler (60s minimum interval)
+```
+
+Alternatively set `DISCOVERY_SCHEDULER_ENABLED=true` to start the scheduler
+inside `server.js`. Manual runs (`POST .../sources/:id/run`, `POST .../run-due`)
+require a Super Admin JWT and at least one **enabled** source.
+
+Adapters:
+
+| Type | Behaviour |
+|---|---|
+| `json` | follows `config.itemPath`; maps configured field paths |
+| `rss` | parses RSS 2.0 and Atom envelopes inline |
+| `html` | uses `cheerio` with configured `itemSelector` and field selectors |
+
+Safety controls:
+
+- Source URLs are SSRF-checked (public HTTP/HTTPS only), redirects are
+  revalidated, response bodies are capped at 2 MB and requests are rate-limited.
+- `robots.txt` is fetched and enforced with longest-match precedence.
+- Credentials for a source come only from `DISCOVERY_*` environment variables,
+  never from source rows or API responses.
+- A source may only be enabled when its licence permits it. The rules in
+  `src/discovery/license.js` are mirrored by migration `016`:
+  `license_class` must be one of `open`, `permission_required`,
+  `non_commercial_only`, `restricted` or `unknown`; `restricted`/`unknown`
+  never enable; `permission_required` needs a permission reference;
+  `non_commercial_only` needs a documented reference before commercial approval.
+- Imports create/match organisations as `pending` and opportunities as
+  `pending`, `published = false`, `verification_status = 'pending'`,
+  `submission_source = 'import'`. Nothing is auto-verified or auto-published.
+- Every run and every admin source/licence/run action is written to
+  `discovery_runs`/`admin_logs`. Run failures are recorded and surfaced, not
+  silently retried forever.
+
+Respect each source's terms of use, API agreement, robots.txt and rate limits.
+PopIA applies to any personal data encountered; do not collect applicant data.
+No scraping logic exists in the Expo app.
 
 ## Operations
 

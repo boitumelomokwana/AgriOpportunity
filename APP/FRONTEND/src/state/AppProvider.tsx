@@ -229,7 +229,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
 
     const channel = supabase
-      .channel('nextstep-live')
+      .channel('agriopportunities-live')
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'opportunities' },

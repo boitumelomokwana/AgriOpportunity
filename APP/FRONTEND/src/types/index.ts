@@ -334,9 +334,11 @@ export interface Organization {
 /** A student application as seen by the company that owns the opportunity. */
 export interface CompanyApplication {
   id: string;
-  userId: string;
+  /** Null for plain organisation members; contact fields are manager-only. */
+  userId: string | null;
   opportunityId: string;
   opportunityTitle: string;
+  /** Empty for plain organisation members; the RPC does not release it. */
   applicantName: string;
   applicantEmail: string | null;
   applicantPhone: string | null;

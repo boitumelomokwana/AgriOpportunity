@@ -16,12 +16,36 @@ export const supabaseConfigError =
   'Supabase is not configured. Set EXPO_PUBLIC_SUPABASE_URL and ' +
   'EXPO_PUBLIC_SUPABASE_ANON_KEY in APP/FRONTEND/.env, then restart Expo.';
 
+/**
+ * `@react-native-async-storage/async-storage` reads `window.localStorage` on
+ * web. Expo Router renders the app in Node during `expo export` and on the
+ * server, where `window` does not exist, so Supabase's session recovery would
+ * crash with "ReferenceError: window is not defined". A non-persistent memory
+ * store is used for that render only; the browser then hydrates with the real
+ * AsyncStorage/localStorage implementation.
+ */
+const memoryStore = new Map<string, string>();
+
+const serverStorage = {
+  getItem: (key: string) => Promise.resolve(memoryStore.get(key) ?? null),
+  setItem: (key: string, value: string) => {
+    memoryStore.set(key, value);
+    return Promise.resolve();
+  },
+  removeItem: (key: string) => {
+    memoryStore.delete(key);
+    return Promise.resolve();
+  },
+};
+
+const authStorage = typeof window === 'undefined' ? serverStorage : AsyncStorage;
+
 let client: SupabaseClient | null = null;
 
 if (isSupabaseConfigured) {
   client = createClient(url, anonKey, {
     auth: {
-      storage: AsyncStorage,
+      storage: authStorage,
       autoRefreshToken: true,
       persistSession: true,
       detectSessionInUrl: false,

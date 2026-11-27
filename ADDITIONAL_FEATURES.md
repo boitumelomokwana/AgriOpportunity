@@ -1,13 +1,13 @@
 # Additional features and changes
 
-This document lists everything added or changed while integrating the NextStep SA
+This document lists everything added or changed while integrating the AgriOpportunities
 Expo app with the authoritative `AgriOpportunity_Supabase` database.
 
 **Ground rules followed**
 
 - The existing database was treated as authoritative. No migration creates,
   replaces, truncates or renames an existing table. Migrations `001`–`010` are
-  unchanged; new work lives in additive migrations `011`–`013`.
+  unchanged; new work lives in additive migrations `011`–`016`.
 - Existing users, profiles, opportunities, organisations, relationships, UUIDs,
   functions and policies are preserved.
 - Existing screens and visual design are reused. Screens were rewired to real
@@ -89,6 +89,46 @@ the UI, decides whether the caller may perform the action.
 `verification_status` are kept and synchronised by trigger in both directions,
 so older code and existing data keep working. Published rows map to
 `verification_status = 'verified'`.
+
+### 1.5 `014_discovery.sql` — automated discovery subsystem
+
+| Table | Purpose |
+|---|---|
+| `discovery_sources` | JSON/RSS/HTML source configuration, schedule, enabled flag and licence metadata in `config->'license'`. Disabled on creation. |
+| `discovery_runs` | One row per sweep: status, counts, duration, error, actor. |
+| `discovered_companies` | Pending import candidates matched to `organizations` by name/website. |
+| `discovered_opportunities` | Pending import candidates with raw payload and normalised fields. |
+
+The migration also adds audited `SECURITY DEFINER` RPCs:
+`upsert_discovery_source`, `set_discovery_source_enabled`,
+`update_discovered_*`, `promote_discovered_*`, `reject_discovered_*`,
+`merge_discovered_company` and `discovery_admin_stats`. Discovery tables are
+admin-readable only; authenticated users have no direct write policy.
+
+### 1.6 `015_company_portal.sql` — company self-service portal
+
+- Optional `organizations.registered_business_name` and `contact_person`.
+- `company_portal` submission source for in-app company listings.
+- `SECURITY DEFINER` RPCs so company owners/managers can create, edit and
+  withdraw **only their own** organisation's opportunities, and review
+  applicants for those listings. Submissions still start as `pending`.
+- No broad company profile SELECT policy. Applicant fields are returned through a
+  narrow RPC field list, and only to approved owners/managers.
+
+### 1.7 `016_license_governance.sql` — licence-aware source rules
+
+Rewrites the discovery source RPCs so the rules in
+`BACKEND/src/discovery/license.js` also hold in the database:
+
+- `license_class` must be `open`, `permission_required`,
+  `non_commercial_only`, `restricted` or `unknown`.
+- `restricted` and `unknown` sources can never be enabled.
+- `permission_required` needs `config.license.permission_reference`.
+- `non_commercial_only` cannot be commercially approved without a documented
+  permission reference.
+- Unclassified sources are stored with governed defaults and remain disabled.
+
+No table, column, policy or grant is changed.
 
 ---
 
@@ -192,6 +232,26 @@ Every score is accompanied by plain-language reasons. No hidden ranking model.
   WebSocket failures.
 - Profile save errors surface as a toast without discarding the optimistic edit.
 
+### 2.6 Admin dashboard, responsive layout and rebrand
+
+- The app is rebranded **AgriOpportunities** in visible text, Expo metadata,
+  package names and documentation. Android/iOS bundle identifiers are unchanged.
+- Dedicated **Administrator** login audience in `auth.tsx`, using the existing
+  Supabase Auth users. The role is read from `admin_roles`; the dashboard
+  re-verifies it on every open and signs the user out / shows access denied if
+  it cannot be confirmed. Sessions persist through the normal Supabase session.
+- Admin tabs: Overview, Review, Companies, Reports, Users, Discovery and Audit
+  log. Tabs are role-filtered and horizontally scrollable on small screens.
+- Discovery tab manages sources, licence reviews, manual runs, discovered
+  companies and opportunities. Source/licence actions are Super Admin only;
+  content actions follow `can_manage_content`; promotion/rejection follows
+  `can_review_opportunities`. All actions show real loading/error/empty states.
+- Audit tab reads `admin_logs`; users tab supports real search, suspension and
+  role assignment.
+- Shared layout work: safe areas, keyboard-aware scrolling, drag-to-dismiss
+  keyboard, max-width content on large screens, 40 px minimum touch targets and
+  long-text/pill overflow handling.
+
 ---
 
 ## 3. Company API backend
@@ -246,6 +306,36 @@ With empty Supabase credentials (no real project available):
 - Invalid JSON → `400`, `invalid_json`
 - `GET /api/company/opportunities` without a key → `401`, `missing_api_key`
 
+### 3.4 Discovery worker and admin API
+
+`src/discovery/` contains configurable JSON, RSS/Atom and HTML adapters, a
+runner, an in-process scheduler and a standalone CLI worker:
+
+```powershell
+npm run discovery:once      # one sweep of due enabled sources
+npm run discovery:worker    # long-running scheduler
+```
+
+`src/routes/adminDiscovery.js` exposes JWT-protected admin endpoints at
+`/api/admin/discovery`:
+
+| Method | Path | Role |
+|---|---|---|
+| `GET` | `/sources` | any admin |
+| `POST` | `/sources` | Super Admin |
+| `PATCH` | `/sources/:id` | Super Admin |
+| `PATCH` | `/sources/:id/license` | Super Admin |
+| `POST` | `/sources/:id/run` | admin; source must be enabled |
+| `POST` | `/run-due` | admin |
+| `GET` | `/runs` | any admin |
+
+Worker safeguards: public HTTP(S)-only SSRF checks, revalidated redirects, 2 MB
+body cap, robots.txt enforcement, configured rate limits, credentials only from
+`DISCOVERY_*` environment variables, and licence checks mirrored in SQL by
+migration `016`. Imports always land as `pending`, `published = false`,
+`verification_status = 'pending'`, `submission_source = 'import'`; nothing is
+auto-verified or auto-published. Run and admin actions are audited.
+
 ---
 
 ## 4. Security summary
@@ -261,16 +351,25 @@ With empty Supabase credentials (no real project available):
 - The Expo app uses only the anon key and relies on Auth + RLS.
 - Validation happens in the API and again inside the database function.
 - Audit trails: `admin_logs`, `api_logs`, `application_status_history`,
-  `api_submissions`.
+  `api_submissions`, `discovery_runs`.
+- Discovery sources are disabled by default and licence-gated. Restricted and
+  unknown sources can never be enabled; the same rule is enforced in SQL and in
+  the worker.
+- Discovered content is never trusted: it stays pending/unpublished until an
+  authorised admin promotes and reviews it.
+- Company-portal access is scoped to the caller's own organisation through
+  `SECURITY DEFINER` RPCs; there is no broad company profile read policy.
 
 ---
 
 ## 5. Configuration and operations
 
 - `APP/FRONTEND/.env.example` — `EXPO_PUBLIC_SUPABASE_URL`,
-  `EXPO_PUBLIC_SUPABASE_ANON_KEY`, `EXPO_PUBLIC_API_URL`.
+  `EXPO_PUBLIC_SUPABASE_ANON_KEY`, `EXPO_PUBLIC_API_URL` (backend origin; `/api`
+  suffix optional).
 - `APP/BACKEND/.env.example` — `PORT`, `SUPABASE_URL`,
-  `SUPABASE_SERVICE_ROLE_KEY`, `CORS_ORIGINS`.
+  `SUPABASE_SERVICE_ROLE_KEY`, `CORS_ORIGINS`,
+  `DISCOVERY_SCHEDULER_ENABLED`, `DISCOVERY_SCHEDULER_INTERVAL_SECONDS`.
 - `APP/Database/AgriOpportunity_Supabase/supabase/config.toml` — local Supabase
   CLI configuration.
 - `APP/Database/AgriOpportunity_Supabase/supabase/tests/verify_setup.sql` —
@@ -278,6 +377,10 @@ With empty Supabase credentials (no real project available):
 - `APP/Database/AgriOpportunity_Supabase/supabase/tests/extended_features_test.sql`
   — end-to-end test of matching, search, saved searches, reports, reminders,
   admin functions, RLS and the company submission workflow.
+- `APP/Database/AgriOpportunity_Supabase/supabase/tests/discovery_test.sql` —
+  discovery lifecycle and licence governance.
+- `APP/Database/AgriOpportunity_Supabase/supabase/tests/company_portal_test.sql`
+  — company ownership/applicant access.
 - READMEs updated for the database, frontend, backend and repository root.
 
 ---
@@ -286,18 +389,24 @@ With empty Supabase credentials (no real project available):
 
 | Check | Result |
 |---|---|
-| Full migration chain `001`–`013` on a throwaway local PostgreSQL 18 cluster | Passed (`ALL_MIGRATIONS_OK`) |
+| Full migration chain `001`–`016` on a throwaway local PostgreSQL 18 cluster | Passed |
 | `verify_setup.sql` | Passed (`ALL CHECKS PASSED`) |
 | `extended_features_test.sql` | Passed end to end |
+| `discovery_test.sql` | Passed (`ALL DISCOVERY CHECKS PASSED`) |
+| `company_portal_test.sql` | Passed end to end |
 | Frontend `tsc --noEmit` | Passed |
+| Frontend `npx expo export --platform web` | Passed (SSR export completes) |
 | Backend `npm run check` | Passed |
+| Backend `npm test` (discovery + licence + scheduler) | Passed, 26/26 |
 | Backend HTTP smoke tests (health/ready/404/400/401/503) | Passed |
+| Hosted Supabase REST reachability with the publishable key | `categories`/`opportunities` 200; private tables correctly 401 |
 
-Not run, because no real Supabase project credentials were supplied:
+Not run, because no service-role credentials or approved sources were supplied:
 
 - `supabase link` / `supabase db push` against the real project.
-- Auth, RLS and realtime behaviour against the hosted project.
-- Company API against real API keys.
+- Auth, RLS, realtime, company portal and admin actions against the hosted project.
+- Company API with real API keys.
+- Real discovery runs against external sources.
 
 The local PostgreSQL cluster had a minimal `auth` schema stub and grants, so the
 migrations and SQL tests are validated for PostgreSQL compatibility, not as a
@@ -307,8 +416,18 @@ substitute for testing on the hosted Supabase instance.
 
 ## 7. Known limitations / pending work
 
-- **Real Supabase deployment is blocked** until a project URL, anon key,
-  service-role key and project ref are provided, with approval to push.
+- **Hosted migration push is blocked** until a service-role key and approval to
+  push are provided. The hosted project is reachable with the publishable key,
+  but migrations `014`–`016` are not confirmed applied there.
+- **Real Auth/RLS/admin E2E is blocked** until hosted test-account credentials or
+  an approved way to create them is available. No signup was forced on the
+  production project.
+- **No discovery source is enabled**, because no external source/API agreement
+  was approved. All sources remain disabled by default; real collection is
+  untested against live data.
+- **The backend has no service-role credentials locally**, so `/ready` is 503,
+  the company API and admin discovery endpoints cannot reach Supabase, and no
+  real discovery run has executed.
 - Password reset sends the email, but the mobile app does not yet handle the
   reset deep link end to end.
 - Push notifications are not implemented; in-app notifications and deadline

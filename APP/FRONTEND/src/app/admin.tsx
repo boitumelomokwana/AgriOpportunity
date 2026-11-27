@@ -200,7 +200,9 @@ export default function AdminScreen() {
   const load = useCallback(async () => {
     if (!isAdmin) return;
     if ((tab === 'queue' || tab === 'reports') && !canReview) return;
-    if (tab === 'users' && !isSuperAdmin) return;
+    if ((tab === 'users' || tab === 'audit') && !isSuperAdmin) return;
+    // Discovery and audit load their own data inside their panels.
+    if (tab === 'discovery' || tab === 'audit') return;
     setLoading(true);
     setError(null);
     try {
@@ -390,7 +392,12 @@ export default function AdminScreen() {
         }
       />
 
-      <View style={styles.tabRow}>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.tabRow}
+        style={styles.tabScroll}
+      >
         {visibleTabs.map((item) => (
           <Chip
             key={item.key}
@@ -399,7 +406,7 @@ export default function AdminScreen() {
             onPress={() => setTab(item.key)}
           />
         ))}
-      </View>
+      </ScrollView>
 
       {error ? (
         <View style={styles.errorCard}>
@@ -559,6 +566,16 @@ export default function AdminScreen() {
             }
           />
         ) : null}
+
+        {tab === 'discovery' ? (
+          <DiscoveryAdmin
+            canManageSources={isSuperAdmin}
+            canEditContent={canManageContent}
+            canReview={canReview}
+          />
+        ) : null}
+
+        {tab === 'audit' && isSuperAdmin ? <AuditLogPanel /> : null}
       </ScrollView>
     </SafeAreaView>
   );
@@ -1694,9 +1711,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  tabScroll: {
+    flexGrow: 0,
+  },
   tabRow: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
     gap: spacing.sm,
     paddingHorizontal: spacing.xl,
     paddingBottom: spacing.md,

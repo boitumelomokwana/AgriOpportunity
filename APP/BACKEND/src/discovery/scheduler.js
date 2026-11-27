@@ -1,6 +1,6 @@
 'use strict';
 
-const { getClient, isConfigured } = require('./supabase');
+const { getClient, isConfigured } = require('../supabase');
 const { runDueSources } = require('./runner');
 
 const DEFAULT_INTERVAL_MS = 15 * 60 * 1000;

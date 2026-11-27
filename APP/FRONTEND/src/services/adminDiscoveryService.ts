@@ -7,6 +7,25 @@ import { requireSupabase } from '@/lib/supabase';
 
 export type DiscoverySourceType = 'json' | 'rss' | 'html';
 
+export type DiscoveryLicenseClass =
+  | 'open'
+  | 'permission_required'
+  | 'non_commercial_only'
+  | 'restricted'
+  | 'unknown';
+
+/** Mirrors BACKEND/src/discovery/license.js DEFAULT_LICENSE. */
+export type SourceLicense = {
+  license_class: DiscoveryLicenseClass;
+  commercial_approved: boolean;
+  attribution_required: boolean;
+  attribution_text: string | null;
+  allowed_usage: string | null;
+  content_storage: string | null;
+  permission_reference: string | null;
+  last_license_review: string | null;
+};
+
 export type DiscoverySource = {
   id: string;
   name: string;
@@ -193,6 +212,49 @@ export interface NewDiscoverySource {
   requires_credentials?: boolean;
   rate_limit_seconds?: number;
   config?: Record<string, unknown>;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Licence governance helpers                                                 */
+/* -------------------------------------------------------------------------- */
+
+export function sourceLicense(source: DiscoverySource): SourceLicense {
+  const raw = (source.config?.license ?? {}) as Partial<SourceLicense> & Record<string, unknown>;
+  return {
+    license_class:
+      typeof raw.license_class === 'string' &&
+      ['open', 'permission_required', 'non_commercial_only', 'restricted', 'unknown'].includes(
+        raw.license_class,
+      )
+        ? (raw.license_class as DiscoveryLicenseClass)
+        : 'unknown',
+    commercial_approved: raw.commercial_approved === true,
+    attribution_required: raw.attribution_required === true,
+    attribution_text: typeof raw.attribution_text === 'string' ? raw.attribution_text : null,
+    allowed_usage: typeof raw.allowed_usage === 'string' ? raw.allowed_usage : null,
+    content_storage: typeof raw.content_storage === 'string' ? raw.content_storage : null,
+    permission_reference:
+      typeof raw.permission_reference === 'string' ? raw.permission_reference : null,
+    last_license_review:
+      typeof raw.last_license_review === 'string' ? raw.last_license_review : null,
+  };
+}
+
+/** Mirrors BACKEND/src/discovery/license.js licenseBlockers(). */
+export function sourceLicenseBlockers(license: SourceLicense): string[] {
+  const blockers: string[] = [];
+  if (license.license_class === 'restricted') {
+    blockers.push('This source is classified as restricted; collection is not allowed.');
+  }
+  if (license.license_class === 'unknown') {
+    blockers.push('This source has not been licence-classified yet (unknown).');
+  }
+  if (license.license_class === 'permission_required' && !license.permission_reference) {
+    blockers.push(
+      'Permission-required sources need a documented permission reference before enabling.',
+    );
+  }
+  return blockers;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -402,7 +464,69 @@ export async function rejectDiscoveredOpportunity(
 
 function apiBaseUrl(): string {
   const configured = (process.env.EXPO_PUBLIC_API_URL ?? '').trim();
-  return (configured || 'http://localhost:3000').replace(/\/+$/, '');
+  // Accept either https://host:3000 or https://host:3000/api so older .env
+  // files keep working; every caller appends its own /api/... path.
+  return (configured || 'http://localhost:3000')
+    .replace(/\/+$/, '')
+    .replace(/\/api$/i, '');
+}
+
+async function backendAuthedFetch(
+  path: string,
+  method: 'POST' | 'PATCH',
+  body: unknown,
+): Promise<unknown> {
+  const client = requireSupabase();
+  const { data: sessionData, error: sessionError } = await client.auth.getSession();
+  if (sessionError) throw toAppError(sessionError);
+  const token = sessionData.session?.access_token;
+  if (!token) {
+    throw new AppError('Your administrator session has expired. Sign in again.', 'PGRST301');
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${apiBaseUrl()}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body ?? {}),
+    });
+  } catch {
+    throw new AppError(
+      'Could not reach the discovery worker. Check EXPO_PUBLIC_API_URL and that the backend is running.',
+      'network_error',
+    );
+  }
+
+  const payload = (await response.json().catch(() => null)) as
+    | { data?: unknown; error?: { message?: string; code?: string } }
+    | null;
+
+  if (!response.ok) {
+    throw new AppError(
+      payload?.error?.message || `The discovery worker returned HTTP ${response.status}.`,
+      payload?.error?.code,
+    );
+  }
+  if (!payload?.data) {
+    throw new AppError('The discovery worker returned an unexpected response.', 'invalid_response');
+  }
+  return payload.data;
+}
+
+/** Record a licence review on a source (Super Admin only, backend-enforced). */
+export async function setDiscoverySourceLicense(
+  sourceId: string,
+  license: SourceLicense,
+): Promise<DiscoverySource> {
+  return (await backendAuthedFetch(
+    `/api/admin/discovery/sources/${encodeURIComponent(sourceId)}/license`,
+    'PATCH',
+    { license },
+  )) as DiscoverySource;
 }
 
 export async function runDiscoverySource(
@@ -460,6 +584,9 @@ export const adminDiscoveryService = {
   listDiscoveredOpportunities,
   listAuditLogs,
   setDiscoverySourceEnabled,
+  setDiscoverySourceLicense,
+  sourceLicense,
+  sourceLicenseBlockers,
   createDiscoverySource,
   updateDiscoveredCompany,
   promoteDiscoveredCompany,

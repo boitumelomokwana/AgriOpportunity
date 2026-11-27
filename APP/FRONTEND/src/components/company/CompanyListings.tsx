@@ -572,7 +572,7 @@ export function CompanyListings({
 
       <SectionHeader
         title={`Applicants (${applications.length})`}
-        subtitle="Students who saved or applied to your opportunities"
+        subtitle="Students who applied to your opportunities"
       />
       {loading ? (
         <View style={styles.inlineLoading}>
@@ -590,11 +590,17 @@ export function CompanyListings({
         <View style={styles.list}>
           {applications.map((application) => {
             const busy = busyApplication === application.id;
+            // The RPC withholds applicant identity and contact fields from
+            // plain members, and from every role until the company is approved.
+            const canSeeApplicant = canManage && isApproved;
             return (
               <View key={application.id} style={styles.applicationCard}>
                 <View style={styles.listingTop}>
                   <View style={styles.listingCopy}>
-                    <Text style={styles.applicantName}>{application.applicantName}</Text>
+                    <Text style={styles.applicantName}>
+                      {application.applicantName ||
+                        (canSeeApplicant ? 'Student applicant' : 'Applicant (details restricted)')}
+                    </Text>
                     <Text style={styles.listingMeta}>{application.opportunityTitle}</Text>
                   </View>
                   <Chip
@@ -609,11 +615,13 @@ export function CompanyListings({
                   />
                 </View>
                 <Text style={styles.applicationMeta}>
-                  {[application.applicantEmail, application.applicantPhone]
-                    .filter(Boolean)
-                    .join(' · ') || 'No contact details shared'}
+                  {canSeeApplicant
+                    ? [application.applicantEmail, application.applicantPhone]
+                        .filter(Boolean)
+                        .join(' · ') || 'No contact details shared'
+                    : 'Contact details are visible to owners and managers of approved companies.'}
                 </Text>
-                {application.notes ? (
+                {canSeeApplicant && application.notes ? (
                   <Text style={styles.applicationNotes}>{application.notes}</Text>
                 ) : null}
 

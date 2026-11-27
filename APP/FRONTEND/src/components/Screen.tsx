@@ -3,6 +3,7 @@ import {
   ScrollView,
   StyleSheet,
   View,
+  useWindowDimensions,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
@@ -25,6 +26,11 @@ export function Screen({
   style,
   bottomInset = true,
 }: ScreenProps) {
+  const { width } = useWindowDimensions();
+  // Keep long forms and lists readable on tablets and small browser windows
+  // without changing the layout on phones.
+  const constrained = width > layout.maxWidth;
+
   return (
     <SafeAreaView edges={['top', 'left', 'right']} style={[styles.safe, style]}>
       {scroll ? (
@@ -32,15 +38,29 @@ export function Screen({
           contentContainerStyle={[
             styles.content,
             bottomInset && styles.bottomInset,
+            constrained && styles.constrained,
             contentStyle,
           ]}
           keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          automaticallyAdjustKeyboardInsets
           showsVerticalScrollIndicator={false}
         >
           {children}
         </ScrollView>
       ) : (
-        <View style={[styles.content, styles.flex, contentStyle]}>{children}</View>
+        <View style={styles.flex}>
+          <View
+            style={[
+              styles.content,
+              styles.flex,
+              constrained && styles.constrained,
+              contentStyle,
+            ]}
+          >
+            {children}
+          </View>
+        </View>
       )}
     </SafeAreaView>
   );
@@ -57,6 +77,11 @@ const styles = StyleSheet.create({
   content: {
     paddingHorizontal: layout.screenPadding,
     paddingTop: spacing.sm,
+  },
+  constrained: {
+    width: '100%',
+    maxWidth: layout.maxWidth,
+    alignSelf: 'center',
   },
   bottomInset: {
     paddingBottom: spacing.xxxl,

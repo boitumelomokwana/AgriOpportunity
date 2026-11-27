@@ -32,7 +32,18 @@ select (public.upsert_discovery_source(
   false,
   false,
   3600,
-  '{"itemPath":"items"}'::jsonb
+  jsonb_build_object(
+    'itemPath', 'items',
+    'license', jsonb_build_object(
+      'license_class', 'open',
+      'commercial_approved', true,
+      'attribution_required', true,
+      'attribution_text', 'Test fixture',
+      'allowed_usage', 'testing only',
+      'content_storage', 'metadata only',
+      'last_license_review', '2026-11-01'
+    )
+  )
 )).id as source_id \gset
 
 select public.set_discovery_source_enabled(:'source_id'::uuid, true);
@@ -220,6 +231,79 @@ begin
     raise exception 'discovery import was not audited';
   end if;
 end $$;
+
+-- ---------------------------------------------------------------------
+-- Licence governance (migration 016)
+-- ---------------------------------------------------------------------
+set local request.jwt.claims = '{"sub":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","role":"authenticated"}';
+set local role authenticated;
+
+do $$
+begin
+  -- A source that was never licence-classified stays disabled and is stored
+  -- with explicit governed defaults instead of an empty classification.
+  perform public.upsert_discovery_source(
+    null, 'Unclassified Feed', 'rss', 'https://example.test/feed.xml',
+    null, null, false, false, 3600, '{}'::jsonb);
+  if not exists (
+    select 1 from public.discovery_sources
+    where name = 'Unclassified Feed'
+      and is_enabled = false
+      and config #>> '{license,license_class}' = 'unknown'
+      and config #>> '{license,commercial_approved}' = 'false'
+  ) then
+    raise exception 'unclassified source did not receive governed defaults';
+  end if;
+
+  begin
+    perform public.upsert_discovery_source(
+      null, 'Unknown But Enabled', 'rss', 'https://example.test/u.xml',
+      null, null, true, false, 3600, '{}'::jsonb);
+    raise exception 'unknown-licence source was enabled';
+  exception when others then
+    if sqlerrm not ilike '%licence-classified%' then
+      raise exception 'unexpected error enabling unknown source: %', sqlerrm;
+    end if;
+  end;
+
+  begin
+    perform public.upsert_discovery_source(
+      null, 'Restricted Feed', 'rss', 'https://example.test/r.xml',
+      null, null, true, false, 3600,
+      '{"license":{"license_class":"restricted"}}'::jsonb);
+    raise exception 'restricted source was enabled';
+  exception when others then
+    if sqlerrm not ilike '%restricted%' then
+      raise exception 'unexpected error enabling restricted source: %', sqlerrm;
+    end if;
+  end;
+
+  begin
+    perform public.upsert_discovery_source(
+      null, 'Permission Feed', 'rss', 'https://example.test/p.xml',
+      null, null, true, false, 3600,
+      '{"license":{"license_class":"permission_required"}}'::jsonb);
+    raise exception 'permission source without a reference was enabled';
+  exception when others then
+    if sqlerrm not ilike '%permission reference%' then
+      raise exception 'unexpected error enabling permission source: %', sqlerrm;
+    end if;
+  end;
+
+  -- The same source becomes enableable once the permission is documented.
+  perform public.upsert_discovery_source(
+    null, 'Permission Feed', 'rss', 'https://example.test/p.xml',
+    null, null, true, false, 3600,
+    '{"license":{"license_class":"permission_required","permission_reference":"Email approval 2026-11-02"}}'::jsonb);
+  if not exists (
+    select 1 from public.discovery_sources
+    where name = 'Permission Feed' and is_enabled
+  ) then
+    raise exception 'documented permission source was not enabled';
+  end if;
+end $$;
+
+reset role;
 
 \echo 'ALL DISCOVERY CHECKS PASSED'
 rollback;
